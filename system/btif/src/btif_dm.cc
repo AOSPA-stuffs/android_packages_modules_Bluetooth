@@ -258,6 +258,8 @@ typedef struct {
 static bluetooth::common::LruCache<RawAddress, std::set<Uuid>> eir_uuids_cache(
     MAX_NUM_DEVICES_IN_EIR_UUID_CACHE);
 
+static std::mutex eir_uuids_cache_lock;
+
 static skip_sdp_entry_t sdp_rejectlist[] = {{76}};  // Apple Mouse and Keyboard
 
 /* This flag will be true if HCI_Inquiry is in progress */
@@ -1636,6 +1638,8 @@ static void btif_dm_search_devices_evt(tBTA_DM_SEARCH_EVT event,
         std::vector<uint8_t> property_value;
         /* Cache EIR queried services */
         if (num_uuids > 0) {
+          std::unique_lock<std::mutex> lock(eir_uuids_cache_lock);
+
           uint16_t* p_uuid16 = (uint16_t*)uuid_list;
           auto uuid_iter = eir_uuids_cache.find(bdaddr);
           if (uuid_iter == eir_uuids_cache.end()) {
@@ -1874,6 +1878,8 @@ static void btif_on_service_discovery_results(
     // Send UUIDs discovered through EIR to Java to unblock pairing intent
     // when SDP failed
     if (result != BTA_SUCCESS) {
+      std::unique_lock<std::mutex> lock(eir_uuids_cache_lock);
+
       auto uuids_iter = eir_uuids_cache.find(bd_addr);
       if (uuids_iter != eir_uuids_cache.end()) {
         num_eir_uuids = uuids_iter->second.size();
@@ -2350,6 +2356,7 @@ void btif_dm_sec_evt(tBTA_DM_SEC_EVT event, tBTA_DM_SEC* p_data) {
         btm_set_bond_type_dev(pairing_cb.bd_addr, BOND_TYPE_UNKNOWN);
         bond_state_changed((bt_status_t)p_data->bond_cancel_cmpl.result,
                            bd_addr, BT_BOND_STATE_NONE);
+        btif_dm_remove_bond(bd_addr);
       }
       break;
 
@@ -3629,6 +3636,9 @@ static void btif_dm_ble_key_notif_evt(tBTA_DM_SP_KEY_NOTIF* p_ssp_key_notif) {
 
   bond_state_changed(BT_STATUS_SUCCESS, bd_addr, BT_BOND_STATE_BONDING);
   pairing_cb.is_ssp = false;
+
+  pairing_cb.is_le_only = true;
+  pairing_cb.is_le_nc = false;
 
   BTM_LogHistory(kBtmLogTagCallback, bd_addr, "Ssp request",
                  base::StringPrintf("passkey:%u", p_ssp_key_notif->passkey));

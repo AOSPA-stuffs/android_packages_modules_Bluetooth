@@ -47,6 +47,7 @@
 #include "packet/packet_view.h"
 #include "ras/ras_packets.h"
 #include "device/include/csconfig.h"
+#include "osi/include/properties.h"
 
 using namespace bluetooth::ras;
 using bluetooth::hci::acl_manager::PacketViewForRecombination;
@@ -76,7 +77,7 @@ static constexpr uint16_t kMaxProcedureCount = 0x01;
 static constexpr uint32_t kMinSubeventLen = 0x0004E2;         // 1250us
 static constexpr uint32_t kMaxSubeventLen = 0x3d0900;         // 4s
 static constexpr uint8_t kTxPwrDelta = 0x00;
-static constexpr uint8_t kProcedureDataBufferSize = 0x10;  // Buffer size of Procedure data
+static uint8_t kProcedureDataBufferSize = 0x10;  // Buffer size of Procedure data
 static constexpr uint16_t kMtuForRasData = 507;            // 512 - 5
 static constexpr uint16_t kRangingCounterMask = 0x0FFF;
 static constexpr uint8_t kInvalidConfigId = 0xFF;
@@ -85,7 +86,9 @@ static constexpr uint32_t kMaxIntervalMs = INT_MAX;  // INT_MAX
 static constexpr uint8_t kMaxRetryCounterForCreateConfig = 0x03;
 long long proc_start_timestampMs;
 long long curr_proc_complete_timestampMs;
+bool is_ras_packets_delayed = false;
 static constexpr uint16_t kInvalidConnInterval = 0;  // valid value is from 0x0006 to 0x0C80
+static constexpr double kConnIntervalUnitMs = 1.25;  // 1.25 ms
 
 struct DistanceMeasurementManager::impl : bluetooth::hal::RangingHalCallback {
   struct CsProcedureData {
@@ -155,6 +158,7 @@ struct DistanceMeasurementManager::impl : bluetooth::hal::RangingHalCallback {
     // If any subevent is received with a Subevent_Done_Status of 0x0 (All results complete for the
     // CS subevent)
     bool contains_complete_subevent_ = false;
+    bool contains_invalid_data_ = false;
     // RAS data
     SegmentationHeader segmentation_header_;
     RangingHeader ranging_header_;
@@ -874,30 +878,59 @@ struct DistanceMeasurementManager::impl : bluetooth::hal::RangingHalCallback {
      max_subevent_len = (procedure_setting.max_subevent_len[0] |
 		         procedure_setting.max_subevent_len[1] <<8 |
                          procedure_setting.max_subevent_len[2]<<16);
-     log::info("min_subevent_len {} max_subevent_len {} preferred_peer_antenna {}",
-	        min_subevent_len, max_subevent_len, procedure_setting.preferred_peer_antenna);
+     log::info("min_subevent_len {} max_subevent_len {} preferred_peer_antenna_value {}",
+	        min_subevent_len, max_subevent_len, preferred_peer_antenna_value);
 
-     if (procedure_setting.preferred_peer_antenna & 0x01)
+     if (preferred_peer_antenna_value & 0x01)
        preferred_peer_antenna.use_first_ordered_antenna_element_ = 1;
-     if (procedure_setting.preferred_peer_antenna & 0x02)
+     if (preferred_peer_antenna_value & 0x02)
        preferred_peer_antenna.use_second_ordered_antenna_element_ = 1;
-     if (procedure_setting.preferred_peer_antenna & 0x04)
+     if (preferred_peer_antenna_value & 0x04)
        preferred_peer_antenna.use_third_ordered_antenna_element_ = 1;
-     if (procedure_setting.preferred_peer_antenna & 0x08)
+     if (preferred_peer_antenna_value & 0x08)
        preferred_peer_antenna.use_fourth_ordered_antenna_element_ = 1;
+
+     uint16_t conn_interval = cs_requester_trackers_[connection_handle].conn_interval_;
+     uint16_t min_period_time_ms = procedure_setting.min_period_between_proc;
+     uint16_t max_period_time_ms = procedure_setting.max_period_between_proc;
+
+     uint16_t min_period_between_proc;
+     uint16_t max_period_between_proc;
+     uint8_t tmp_tone_antenna_config_sel =  tone_antenna_config_selection;
+
+     if (config_used) {
+       min_period_between_proc = procedure_setting.min_period_between_proc;
+       max_period_between_proc = procedure_setting.max_period_between_proc;
+       log::info("Using local config: min_period_between_proc={}, max_period_between_proc={}, "
+                 "tone_antenna_config_sel={}", min_period_between_proc, max_period_between_proc,
+                  tmp_tone_antenna_config_sel);
+     } else {
+       min_period_between_proc = static_cast<uint16_t>(std::round(
+           (double)min_period_time_ms / (conn_interval * kConnIntervalUnitMs)));
+       max_period_between_proc = static_cast<uint16_t>(std::round(
+           (double)max_period_time_ms / (conn_interval * kConnIntervalUnitMs)));
+       log::info("Using static config: min_period_between_proc={}, max_period_between_proc={}, "
+                 "tone_antenna_config_sel={}", min_period_between_proc, max_period_between_proc,
+                  tmp_tone_antenna_config_sel);
+     }
+
+     log::info("config_avb: conn_interval={}, min_period_time={}ms, max_period_time={}ms, "
+               "min_period_between_proc={}, max_period_between_proc={}",
+               conn_interval, min_period_time_ms, max_period_time_ms,
+               min_period_between_proc, max_period_between_proc);
 
       hci_layer_->EnqueueCommand(
             LeCsSetProcedureParametersBuilder::Create(
             connection_handle,
             config_id,
             procedure_setting.max_proc_duration,
-            procedure_setting.min_period_between_proc,
-            procedure_setting.max_period_between_proc,
+            min_period_between_proc,
+            max_period_between_proc,
             procedure_setting.max_proc_count,
             min_subevent_len,
 	    max_subevent_len,
            // kToneAntennaConfigSelection,
-	    procedure_setting.tone_ant_cfg_selection,
+            tmp_tone_antenna_config_sel,
             (CsPhy)procedure_setting.phy,
             procedure_setting.tx_pwr_delta,
             preferred_peer_antenna,
@@ -1334,6 +1367,15 @@ struct DistanceMeasurementManager::impl : bluetooth::hal::RangingHalCallback {
         log::error("no tracker is available for {}", connection_handle);
         return;
       }
+      if (is_ras_packets_delayed) {
+        is_ras_packets_delayed = false;
+        std::vector<CsProcedureData>& data_list = live_tracker->procedure_data_list;
+        while (!data_list.empty()) {
+          data_list.erase(data_list.begin());
+        }
+        send_le_cs_procedure_enable(connection_handle, Enable::ENABLED);
+        return;
+      }
       reset_tracker_on_stopped(*live_tracker);
     }
     // reset the procedure data list.
@@ -1475,17 +1517,19 @@ struct DistanceMeasurementManager::impl : bluetooth::hal::RangingHalCallback {
 
     // Send data to RAS server
     if (subevent_done_status != CsSubeventDoneStatus::PARTIAL_RESULTS) {
-      procedure_data->ras_subevent_header_.ranging_done_status_ =
-              static_cast<RangingDoneStatus>(procedure_done_status);
-      procedure_data->ras_subevent_header_.subevent_done_status_ =
-              static_cast<SubeventDoneStatus>(subevent_done_status);
-      auto builder = RasSubeventBuilder::Create(procedure_data->ras_subevent_header_,
-                                                procedure_data->ras_subevent_data_);
-      auto subevent_raw = builder_to_bytes(std::move(builder));
-      append_vector(procedure_data->ras_raw_data_, subevent_raw);
-      // erase buffer
-      procedure_data->ras_subevent_data_.clear();
-      send_on_demand_data(live_tracker->address, procedure_data);
+        if (!procedure_data->contains_invalid_data_) {
+            procedure_data->ras_subevent_header_.ranging_done_status_ =
+                static_cast<RangingDoneStatus>(procedure_done_status);
+            procedure_data->ras_subevent_header_.subevent_done_status_ =
+                static_cast<SubeventDoneStatus>(subevent_done_status);
+            auto builder = RasSubeventBuilder::Create(procedure_data->ras_subevent_header_,
+                    procedure_data->ras_subevent_data_);
+            auto subevent_raw = builder_to_bytes(std::move(builder));
+            append_vector(procedure_data->ras_raw_data_, subevent_raw);
+            // erase buffer
+            procedure_data->ras_subevent_data_.clear();
+            send_on_demand_data(live_tracker->address, procedure_data);
+        }
       // remove procedure data sent previously
       if (procedure_done_status == CsProcedureDoneStatus::ALL_RESULTS_COMPLETE) {
         delete_consumed_procedure_data(live_tracker, live_tracker->procedure_counter);
@@ -1581,7 +1625,6 @@ struct DistanceMeasurementManager::impl : bluetooth::hal::RangingHalCallback {
       tracker.segment_data_.AppendPacketView(
               segment.GetLittleEndianSubview(segmentation_header.size(), segment.size()));
     }
-
     if (segmentation_header.last_segment_) {
       parse_ras_segments(tracker.ranging_header_, tracker.segment_data_, connection_handle);
     }
@@ -1607,6 +1650,14 @@ struct DistanceMeasurementManager::impl : bluetooth::hal::RangingHalCallback {
   void parse_ras_segments(RangingHeader ranging_header, PacketViewForRecombination& segment_data,
                           uint16_t connection_handle) {
     log::verbose("Data size {}, Ranging_header {}", segment_data.size(), ranging_header.ToString());
+    if ((cs_requester_trackers_[connection_handle]
+            .procedure_data_list.back().counter & kRangingCounterMask)
+        - ranging_header.ranging_counter_ >= kProcedureDataBufferSize) {
+      log::warn("Delay in receiving RAS packets, restarting procedures!");
+      is_ras_packets_delayed = true;
+      send_le_cs_procedure_enable(connection_handle, Enable::DISABLED);
+      return;
+    }
     auto procedure_data =
             get_procedure_data_for_ras(connection_handle, ranging_header.ranging_counter_);
     if (procedure_data == nullptr) {
@@ -1771,6 +1822,15 @@ struct DistanceMeasurementManager::impl : bluetooth::hal::RangingHalCallback {
             } else {
               procedure_data->antenna_permutation_index_reflector.push_back(permutation_index);
             }
+
+            if (!is_valid_antenna_permutation_data(permutation_index, num_antenna_paths)) {
+              log::error(
+                      "Received invalid antenna permutation data (index: {}, paths: {}) for Mode 2 "
+                      "data",
+                      permutation_index, num_antenna_paths);
+              procedure_data->contains_invalid_data_ = true;
+              return;  // Skip following data
+            }
             // Parse in ascending order of antenna position with tone extension data at the end
             for (uint8_t k = 0; k < num_tone_data; k++) {
               uint8_t antenna_path =
@@ -1901,6 +1961,15 @@ struct DistanceMeasurementManager::impl : bluetooth::hal::RangingHalCallback {
                 view_tone_data.insert(view_tone_data.end(), tone_data.begin(), tone_data.end());
               }
             }
+
+            if (!is_valid_antenna_permutation_data(permutation_index, num_antenna_paths)) {
+              log::error(
+                      "Received invalid antenna permutation data (index: {}, paths: {}) for Mode 3 "
+                      "data",
+                      permutation_index, num_antenna_paths);
+              procedure_data->contains_invalid_data_ = true;
+              return;  // Skip following data
+            }
             // Parse in ascending order of antenna position with tone extension data at the end
             for (uint16_t k = 0; k < num_tone_data; k++) {
               uint8_t antenna_path =
@@ -1970,7 +2039,11 @@ struct DistanceMeasurementManager::impl : bluetooth::hal::RangingHalCallback {
     BitInserter bi(ranging_header_raw);
     data_list.back().ranging_header_.Serialize(bi);
     append_vector(data_list.back().ras_raw_data_, ranging_header_raw);
-
+    char proc_buffer_size[PROPERTY_VALUE_MAX] = {0};
+    osi_property_get("persist.bluetooth.bcs.proc_buffer_size", proc_buffer_size, "");
+    if (strlen(proc_buffer_size) != 0) {
+      kProcedureDataBufferSize = static_cast<uint8_t>(atoi(proc_buffer_size));
+    }
     if (data_list.size() > kProcedureDataBufferSize) {
       log::warn("buffer full, drop procedure data with counter: {}", data_list.front().counter);
       data_list.erase(data_list.begin());
@@ -2021,7 +2094,7 @@ struct DistanceMeasurementManager::impl : bluetooth::hal::RangingHalCallback {
                  (uint16_t)procedure_data->counter, (uint16_t)procedure_data->step_channel.size(),
                  (uint16_t)live_tracker->main_mode_type, (uint16_t)live_tracker->sub_mode_type);
 
-      if (ranging_hal_->IsBound()) {
+      if (ranging_hal_->IsBound() && !procedure_data->contains_invalid_data_) {
         // Use algorithm in the HAL
         bluetooth::hal::ChannelSoundingRawData raw_data;
         raw_data.procedure_counter_ = live_tracker->procedure_counter;
@@ -2260,7 +2333,16 @@ struct DistanceMeasurementManager::impl : bluetooth::hal::RangingHalCallback {
             procedure_data.step_channel.push_back(step_channel);
           }
           auto tone_data = tone_data_view.tone_data_;
+          // Validate permutation index based on num_antenna_paths
           uint8_t permutation_index = tone_data_view.antenna_permutation_index_;
+          if (!is_valid_antenna_permutation_data(permutation_index, num_antenna_paths)) {
+            log::error(
+                    "Received invalid antenna permutation data (index: {}, paths: {}) for Mode 2 "
+                    "data",
+                    permutation_index, num_antenna_paths);
+            procedure_data.contains_invalid_data_ = true;
+            return;  // Skip following data
+          }
           if (role == CsRole::INITIATOR) {
             procedure_data.antenna_permutation_index_initiator.push_back(permutation_index);
           } else {
@@ -2367,6 +2449,17 @@ struct DistanceMeasurementManager::impl : bluetooth::hal::RangingHalCallback {
               view_tone_data.insert(view_tone_data.end(), tone_data.begin(), tone_data.end());
             }
           }
+
+          // Validate permutation index based on num_antenna_paths
+          if (!is_valid_antenna_permutation_data(permutation_index, num_antenna_paths)) {
+            log::error(
+                    "Received invalid antenna permutation data (index: {}, paths: {}) for Mode 3 "
+                    "data",
+                    permutation_index, num_antenna_paths);
+            procedure_data.contains_invalid_data_ = true;
+            return;  // Skip following data
+          }
+
           // Parse in ascending order of antenna position with tone extension data at the end
           uint16_t num_tone_data = num_antenna_paths + 1;
           for (uint16_t k = 0; k < num_tone_data; k++) {
@@ -2395,6 +2488,14 @@ struct DistanceMeasurementManager::impl : bluetooth::hal::RangingHalCallback {
         }
       }
     }
+  }
+
+  bool is_valid_antenna_permutation_data(uint8_t permutation_index, uint8_t num_antenna_paths) {
+    if (num_antenna_paths < 1 || num_antenna_paths > 4) {
+      return false;
+    }
+    uint8_t max_valid_permutation_index = max_valid_permutation_index_table_[num_antenna_paths - 1];
+    return permutation_index <= max_valid_permutation_index;
   }
 
   double get_iq_value(uint16_t sample) {
@@ -2593,6 +2694,9 @@ struct DistanceMeasurementManager::impl : bluetooth::hal::RangingHalCallback {
           {0, 4, 5, 6}, {1, 7, 7, 7}, {2, 7, 7, 7}, {3, 7, 7, 7}};
   // A table that maps Antenna Configuration Index to Preferred Peer Antenna.
   uint8_t cs_preferred_peer_antenna_mapping_table_[8] = {1, 1, 1, 1, 3, 7, 15, 3};
+  // A table that maps the maximum valid permutation index based on num_antenna_paths.
+  // The total number of permutations for N items is N! (index start from 0).
+  uint8_t max_valid_permutation_index_table_[4] = {0, 1, 5, 23};
   // Antenna path permutations. See Channel Sounding CR_PR for the details.
   uint8_t cs_antenna_permutation_array_[24][4] = {
           {1, 2, 3, 4}, {2, 1, 3, 4}, {1, 3, 2, 4}, {3, 1, 2, 4}, {3, 2, 1, 4}, {2, 3, 1, 4},

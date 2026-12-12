@@ -578,10 +578,12 @@ void smp_proc_pair_cmd(tSMP_CB* p_cb, tSMP_INT_DATA* p_data) {
   STREAM_TO_UINT8(p_cb->peer_i_key, p);
   STREAM_TO_UINT8(p_cb->peer_r_key, p);
 
-  tSMP_STATUS reason = p_cb->cert_failure;
-  if (reason == SMP_ENC_KEY_SIZE) {
+  int min_key_size = btm_sec_get_min_enc_key_size();
+  if (p_cb->cert_failure == SMP_ENC_KEY_SIZE || p_cb->peer_enc_size < min_key_size) {
+    log::warn("Encryption key size {} smaller than the minimum {}", p_cb->peer_enc_size,
+              min_key_size);
     tSMP_INT_DATA smp_int_data;
-    smp_int_data.status = reason;
+    smp_int_data.status = SMP_ENC_KEY_SIZE;
     smp_sm_event(p_cb, SMP_AUTH_CMPL_EVT, &smp_int_data);
     return;
   }
@@ -864,6 +866,16 @@ void smp_br_process_pairing_command(tSMP_CB* p_cb, tSMP_INT_DATA* p_data) {
   STREAM_TO_UINT8(p_cb->peer_i_key, p);
   STREAM_TO_UINT8(p_cb->peer_r_key, p);
 
+  int min_key_size = btm_sec_get_min_enc_key_size();
+  if (p_cb->peer_enc_size < min_key_size) {
+    log::warn("Encryption key size {} smaller than the minimum {}", p_cb->peer_enc_size,
+              min_key_size);
+    tSMP_INT_DATA smp_int_data;
+    smp_int_data.status = SMP_ENC_KEY_SIZE;
+    smp_br_state_machine_event(p_cb, SMP_BR_AUTH_CMPL_EVT, &smp_int_data);
+    return;
+  }
+
   if (smp_command_has_invalid_parameters(p_cb)) {
     tSMP_INT_DATA smp_int_data;
     smp_int_data.status = SMP_INVALID_PARAMETERS;
@@ -1098,6 +1110,8 @@ void smp_proc_srk_info(tSMP_CB* p_cb, tSMP_INT_DATA* p_data) {
 
   smp_update_key_mask(p_cb, SMP_SEC_KEY_TYPE_CSRK, true);
 
+  smp_key_distribution_by_transport(p_cb, NULL);
+
   /* save CSRK to security record */
   tBTM_LE_KEY_VALUE le_key = {
       .pcsrk_key =
@@ -1116,7 +1130,6 @@ void smp_proc_srk_info(tSMP_CB* p_cb, tSMP_INT_DATA* p_data) {
   if ((p_cb->peer_auth_req & SMP_AUTH_BOND) &&
       (p_cb->loc_auth_req & SMP_AUTH_BOND))
     btm_sec_save_le_key(p_cb->pairing_bda, BTM_LE_KEY_PCSRK, &le_key, true);
-  smp_key_distribution_by_transport(p_cb, NULL);
 }
 
 /*******************************************************************************
@@ -1608,8 +1621,33 @@ void smp_pairing_cmpl(tSMP_CB* p_cb, tSMP_INT_DATA* /* p_data */) {
  *                  callback and remove the connection if needed.
  ******************************************************************************/
 void smp_pair_terminate(tSMP_CB* p_cb, tSMP_INT_DATA* /* p_data */) {
-  log::verbose("addr:{}", p_cb->pairing_bda);
-  p_cb->status = SMP_CONN_TOUT;
+  log::verbose("addr:{}, role={}, local_i_key=0x{:02x}, local_r_key=0x{:02x}",
+               p_cb->pairing_bda, p_cb->role, p_cb->local_i_key, p_cb->local_r_key);
+
+  if (p_cb->role == HCI_ROLE_PERIPHERAL && p_cb->local_i_key != 0) {
+    // Check if device is already bonded to differentiate between:
+    // 1. Initial pairing failure (should remove bond)
+    // 2. Encryption failure on existing bond (should preserve bond)
+    tBTM_SEC_DEV_REC* p_dev_rec = btm_find_dev(p_cb->pairing_bda);
+    bool is_already_bonded = (p_dev_rec &&
+                             (p_dev_rec->sec_rec.sec_flags & BTM_SEC_LE_LINK_KEY_KNOWN));
+
+    if (is_already_bonded) {
+      // For existing bonds, treat as connection timeout, not auth failure
+      // This preserves the bond and allows retry on next connection
+      p_cb->status = SMP_CONN_TOUT;
+      log::warn("Encryption timeout on existing bond addr:{}, preserving keys, local_i_key=0x{:02x}",
+               p_cb->pairing_bda, p_cb->local_i_key);
+    } else {
+      // For initial pairing, treat as auth failure (removes bond)
+      p_cb->status = SMP_PAIR_AUTH_FAIL;
+      log::error("Initial pairing failed addr:{}, removing bond, local_i_key=0x{:02x}",
+                p_cb->pairing_bda, p_cb->local_i_key);
+    }
+  } else {
+    p_cb->status = SMP_CONN_TOUT;
+  }
+
   smp_proc_pairing_cmpl(p_cb);
 }
 
